@@ -126,6 +126,8 @@ class OpenFold3AllAtom(ModelRunner):
                 self.model.aux_heads.pae,
             ]
             self._freeze_model_params(exempt_submodule=exempt_submodule)
+        elif stage == "fit":
+            self._apply_finetune_mode()
 
         # Initialize the gradient manager if doing per-sample grad clipping
         if self.per_sample_grad_clipping:
@@ -133,6 +135,110 @@ class OpenFold3AllAtom(ModelRunner):
                 model=self.model, trainer=self.trainer, logger=self.logger
             )
             self._identify_confidence_params()
+
+    def _apply_finetune_mode(self):
+        """Freeze everything outside the parameter subset named by finetune_mode.
+
+        Modes:
+            full             - no freezing (default; upstream behaviour)
+            diffusion        - only the diffusion module trains
+            pairformer       - only the 48-block Pairformer trunk trains
+            pairformer_block - only Pairformer block `finetune_pairformer_block`
+                               (human-facing 1-48) trains
+
+        Note: `self.model.sample_diffusion.diffusion_module` IS
+        `self.model.diffusion_module` (model.py:110), so the exempt list is deduped by
+        id() to avoid double-counting parameters.
+        """
+        mode = self.config.settings.finetune_mode
+        n_blocks = len(self.model.pairformer_stack.blocks)
+
+        if mode == "full":
+            exempt = None
+        elif mode == "diffusion":
+            exempt = [self.model.diffusion_module]
+        elif mode == "pairformer":
+            exempt = [self.model.pairformer_stack]
+        elif mode == "pairformer_block":
+            block = self.config.settings.finetune_pairformer_block
+            if block is None:
+                raise ValueError(
+                    "finetune_mode='pairformer_block' requires "
+                    "settings.finetune_pairformer_block (1-based, "
+                    f"1-{n_blocks})"
+                )
+            if not 1 <= block <= n_blocks:
+                raise ValueError(
+                    f"finetune_pairformer_block must be in 1-{n_blocks} "
+                    f"(1-based), got {block}"
+                )
+            # Convert 1-based to 0-based exactly once, here.
+            exempt = [self.model.pairformer_stack.blocks[block - 1]]
+        else:
+            raise ValueError(
+                f"Unknown finetune_mode {mode!r}. Expected one of: full, diffusion, "
+                "pairformer, pairformer_block"
+            )
+
+        if exempt is not None:
+            deduped, seen = [], set()
+            for module in exempt:
+                if id(module) not in seen:
+                    seen.add(id(module))
+                    deduped.append(module)
+            self._freeze_model_params(exempt_submodule=deduped)
+
+        self._log_trainable_params(mode)
+
+    def _log_trainable_params(self, mode: str):
+        """Record the trainable set so 'block 48 didn't help' stays distinguishable
+        from 'block 48 barely moved'."""
+        named = list(self.model.named_parameters())
+        total = sum(p.numel() for _, p in named)
+        trainable_named = [(n, p) for n, p in named if p.requires_grad]
+        trainable = sum(p.numel() for _, p in trainable_named)
+
+        pct = 100.0 * trainable / total if total else 0.0
+        block = self.config.settings.finetune_pairformer_block
+        header = (
+            f"[finetune] mode={mode}"
+            + (f" block={block}" if mode == "pairformer_block" else "")
+        )
+        logger.warning(header)
+        logger.warning(
+            f"[finetune] trainable {trainable:,} / {total:,} params ({pct:.3f}%) "
+            f"across {len(trainable_named)} tensors"
+        )
+
+        if mode == "pairformer_block":
+            # Assert every other block really is frozen.
+            frozen_blocks = 0
+            for idx, blk in enumerate(self.model.pairformer_stack.blocks):
+                any_trainable = any(p.requires_grad for p in blk.parameters())
+                if idx == block - 1:
+                    if not any_trainable:
+                        raise RuntimeError(
+                            f"Block {block} (index {idx}) should be trainable but is "
+                            "entirely frozen"
+                        )
+                elif any_trainable:
+                    raise RuntimeError(
+                        f"Block index {idx} should be frozen but has trainable params"
+                    )
+                else:
+                    frozen_blocks += 1
+            logger.warning(
+                f"[finetune] asserted {frozen_blocks} of "
+                f"{len(self.model.pairformer_stack.blocks)} Pairformer blocks frozen; "
+                f"block {block} (index {block - 1}) trainable"
+            )
+
+        for name, _ in trainable_named[:8]:
+            logger.warning(f"[finetune]   trainable: {name}")
+        if len(trainable_named) > 8:
+            logger.warning(
+                f"[finetune]   ... {len(trainable_named) - 8} more trainable tensors"
+            )
 
     def _freeze_model_params(self, exempt_submodule: list[torch.nn.Module]):
         """Freeze all model parameters excluding those specified in exempt_submodule."""
@@ -715,6 +821,13 @@ class OpenFold3AllAtom(ModelRunner):
                     else:
                         grad = param.grad
 
+                    # A frozen block has no grad at all. This is expected under
+                    # settings.finetune_mode (diffusion / pairformer_block), where
+                    # some of the sampled blocks are frozen by design, so skip
+                    # rather than dereferencing None.
+                    if grad is None:
+                        continue
+
                     assert not grad.requires_grad
 
                     if log_grad_metrics:
@@ -904,8 +1017,13 @@ class OpenFold3AllAtom(ModelRunner):
     def configure_optimizers(self) -> dict:
         optimizer_config = self.config.settings.optimizer
 
+        # Only pass parameters that actually receive gradients. Adam would skip
+        # frozen ones anyway, but the param groups and the AlphaFoldLRScheduler
+        # should reflect the real trainable set.
+        trainable_params = [p for p in self.model.parameters() if p.requires_grad]
+
         optimizer = torch.optim.Adam(
-            self.model.parameters(),
+            trainable_params,
             lr=optimizer_config.learning_rate,
             betas=(optimizer_config.beta1, optimizer_config.beta2),
             eps=optimizer_config.eps,

@@ -44,6 +44,11 @@ n_key = mlc.FieldReference(128, field_type=int)
 
 # Model components
 train_confidence_only = mlc.FieldReference(False, field_type=bool)
+# Which parameter subset stays trainable during fine-tuning.
+# "full" | "diffusion" | "pairformer" | "pairformer_block"
+finetune_mode = mlc.FieldReference("full", field_type=str)
+# 1-based Pairformer block index (1-48), used only by "pairformer_block".
+finetune_pairformer_block = mlc.FieldReference(None, field_type=int)
 pae_head_enabled = mlc.FieldReference(True, field_type=bool)
 
 eps = mlc.FieldReference(1e-8, field_type=float)
@@ -139,6 +144,8 @@ model_config = mlc.ConfigDict(
             "ckpt_intermediate_steps": ckpt_intermediate_steps,
             "clear_cache_between_steps": False,
             "train_confidence_only": train_confidence_only,
+            "finetune_mode": finetune_mode,
+            "finetune_pairformer_block": finetune_pairformer_block,
             "optimizer": {
                 "learning_rate": 1.8e-3,
                 "beta1": 0.9,
