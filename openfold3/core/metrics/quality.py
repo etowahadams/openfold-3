@@ -19,6 +19,8 @@ from typing import Literal
 
 import torch
 
+from openfold3.core.metrics.subsets import SUBSET_ID_TO_NAME
+
 from openfold3.core.data.resources.lists import (
     AB_AG_CHAIN_PAIR_TYPES,
     AB_AG_CHAIN_TYPES,
@@ -2322,7 +2324,49 @@ def get_metrics(
         name: value for name, value in metrics.items() if value is not None
     }
 
+    valid_metrics.update(_get_subset_metrics(batch, valid_metrics))
+
     return valid_metrics
+
+
+def _get_subset_metrics(batch, metrics: dict) -> dict:
+    """Break `lddt_inter_protein_ligand` out by MCS-RMSD validation subset.
+
+    Follows the AB/AG emission idiom: a key is emitted ONLY when the subset applies to
+    this batch, so `_log_epoch_metrics` never sees a zero-denominator metric and a run
+    whose validation set has an empty bin simply omits that key rather than logging NaN.
+
+    The emitted tensor is the aggregate metric itself, unmodified, so it flows through
+    exactly the same `0.5 * (top_1 + best)` sample reduction in
+    `compute_valid_model_selection_metrics`. Row-masking is deliberately NOT used:
+    that function indexes `metric_values[arange(shape[0]), top1_global_pde]`, so a
+    masked tensor with fewer rows than the batch would break the indexing.
+    """
+    aggregate = metrics.get("lddt_inter_protein_ligand")
+    if aggregate is None:
+        return {}
+
+    ground_truth = batch.get("ground_truth", {})
+    subset_ids = ground_truth.get("validation_subset_id")
+    if subset_ids is None:
+        # Training batches and validation sets without a sidecar: no breakdown.
+        return {}
+
+    unique_ids = torch.unique(subset_ids)
+    if unique_ids.numel() != 1:
+        raise ValueError(
+            "Mixed validation subsets within one batch are not supported: the sample "
+            "reduction in compute_valid_model_selection_metrics indexes by batch row, "
+            f"so all rows must share a subset. Got ids {unique_ids.tolist()}. Use "
+            "batch_size=1 for subset-labelled validation."
+        )
+
+    subset_name = SUBSET_ID_TO_NAME.get(int(unique_ids.item()))
+    if subset_name is None:
+        # Code 0 == "no subset".
+        return {}
+
+    return {f"lddt_inter_protein_ligand_{subset_name}": aggregate}
 
 
 def get_metrics_chunked(

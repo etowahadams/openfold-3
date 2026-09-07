@@ -45,8 +45,14 @@ from openfold3.core.utils.timing import PerformanceTimer
 from openfold3.projects.of3_all_atom.config.model_config import (
     model_selection_metric_weights_config,
 )
+from openfold3.core.metrics.subsets import (
+    SUBSET_ID_TO_NAME,
+    SUBSETS_WITH_SUCCESS_RATE,
+    SUCCESS_LDDT_THRESHOLD,
+)
 from openfold3.projects.of3_all_atom.constants import (
     CORRELATION_METRICS,
+    MCS_RMSD_CORRELATION_METRIC,
     METRIC_DENOMINATOR_ATTRS,
     TRAIN_LOGGED_METRICS,
     TRAIN_LOSSES,
@@ -280,6 +286,8 @@ class OpenFold3AllAtom(ModelRunner):
             )
 
             for metric_name in CORRELATION_METRICS:
+                if metric_name == MCS_RMSD_CORRELATION_METRIC:
+                    continue
                 molecule_type = metric_name.split("_")[-1]
                 plddt_key = f"plddt_{molecule_type}"
                 lddt_key = f"lddt_intra_{molecule_type}"
@@ -292,7 +300,51 @@ class OpenFold3AllAtom(ModelRunner):
                     lddt = lddt.reshape((-1, 1))
                     metrics[metric_name] = (lddt, plddt)
 
+            metrics.update(self._get_subset_success_metrics(batch, metrics))
+
             return metrics
+
+    @staticmethod
+    def _get_subset_success_metrics(batch, metrics: dict) -> dict:
+        """Success rates and the lDDT-vs-MCS-RMSD correlation.
+
+        Computed here, AFTER compute_valid_model_selection_metrics, so the threshold is
+        applied to the same reduced per-example lDDT that the aggregate reports. A
+        threshold applied inside get_metrics would act on per-sample values before the
+        `0.5 * (top_1 + best)` reduction and would not mean the same thing.
+
+        Success is a per-example 0/1 fed to MeanMetric -- never a threshold on an
+        already-averaged lDDT.
+        """
+        out = {}
+        aggregate = metrics.get("lddt_inter_protein_ligand")
+        if aggregate is None:
+            return out
+
+        success = (aggregate > SUCCESS_LDDT_THRESHOLD).float()
+        out["lddt_inter_protein_ligand_gt_08"] = success
+
+        ground_truth = batch.get("ground_truth", {})
+        subset_ids = ground_truth.get("validation_subset_id")
+        if subset_ids is None:
+            return out
+
+        unique_ids = torch.unique(subset_ids)
+        if unique_ids.numel() == 1:
+            subset_name = SUBSET_ID_TO_NAME.get(int(unique_ids.item()))
+            # Suppressed for the thin subsets (see subsets.SUBSETS_WITH_SUCCESS_RATE):
+            # a success rate over 6 or 3 structures quantises to 17% / 33% steps.
+            if subset_name in SUBSETS_WITH_SUCCESS_RATE:
+                out[f"lddt_inter_protein_ligand_gt_08_{subset_name}"] = success
+
+        mcs_rmsd = ground_truth.get("validation_mcs_rmsd")
+        if mcs_rmsd is not None:
+            out[MCS_RMSD_CORRELATION_METRIC] = (
+                aggregate.reshape((-1, 1)).float(),
+                mcs_rmsd.to(aggregate.device).reshape((-1, 1)).float(),
+            )
+
+        return out
 
     def _log(
         self, loss_breakdown, batch, outputs, train=True, log_train_step_metrics=True

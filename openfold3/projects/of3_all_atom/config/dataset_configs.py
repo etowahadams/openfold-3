@@ -70,6 +70,10 @@ class TrainingDatasetPaths(BaseModel):
     """Dataset paths used by each dataset."""
 
     dataset_cache_file: FilePath | DirectoryPath
+    # Sidecar JSON mapping pdb_id -> {"subset": str, "mcs_rmsd": float, ...}, used to
+    # break validation metrics out by MCS-RMSD subset. Validation datasets only;
+    # training datasets leave it None and the metric code falls back to zeros.
+    validation_subset_file: FilePathOrNone = None
     alignments_directory: DirectoryPathOrNone = None
     alignment_db_directory: DirectoryPathOrNone = None
     alignment_array_directory: DirectoryPathOrNone = None

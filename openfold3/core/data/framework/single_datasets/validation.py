@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import logging
 import random
 import traceback
@@ -39,9 +40,11 @@ from openfold3.core.data.resources.lists import (
     AB_AG_CHAIN_PAIR_TYPES,
     AB_AG_CHAIN_TYPES,
 )
+from openfold3.core.metrics.subsets import SUBSET_NAME_TO_ID
 from openfold3.core.utils.atomize_utils import broadcast_token_feat_to_atoms
 
 logger = logging.getLogger(__name__)
+
 
 
 @register_dataset
@@ -65,6 +68,28 @@ class ValidationPDBDataset(BaseOF3Dataset):
 
         # Release so fork/forkserver inherits clean state for the first epoch
         self.dataset_cache.release_connections()
+
+        # Optional MCS-RMSD subset sidecar (see SUBSET_NAME_TO_ID). Absent for
+        # ordinary validation sets, in which case no subset features are emitted and
+        # the metric code falls back to the aggregate only.
+        self.validation_subsets = {}
+        subset_file = dataset_config.dataset_paths.validation_subset_file
+        if subset_file is not None:
+            with open(subset_file) as handle:
+                self.validation_subsets = json.load(handle)
+            missing = [
+                p for p in self.dataset_cache.structure_data
+                if p not in self.validation_subsets
+            ]
+            if missing:
+                raise KeyError(
+                    f"{len(missing)} validation structures have no entry in "
+                    f"{subset_file}: {missing[:5]}"
+                )
+            logger.info(
+                f"Loaded subset labels for {len(self.validation_subsets)} structures "
+                f"from {subset_file}"
+            )
 
         # Cropping should be disabled for validation datasets
         if self.crop["token_crop"]["enabled"]:
@@ -366,6 +391,26 @@ class ValidationPDBDataset(BaseOF3Dataset):
 
         return features
 
+    def get_subset_features(self, pdb_id: str) -> dict:
+        """Per-example scalar subset label and MCS-RMSD for validation breakdowns.
+
+        Returns an empty dict when no sidecar is configured, so ordinary validation
+        sets are unaffected. Unlike the AB/AG features these are per-EXAMPLE, not
+        per-chain, so they are plain scalars rather than dense per-atom tensors.
+        """
+        if not self.validation_subsets:
+            return {}
+
+        entry = self.validation_subsets[pdb_id]
+        subset_id = SUBSET_NAME_TO_ID[entry["subset"]]
+
+        return {
+            "validation_subset_id": torch.tensor([subset_id], dtype=torch.long),
+            "validation_mcs_rmsd": torch.tensor(
+                [float(entry["mcs_rmsd"])], dtype=torch.float32
+            ),
+        }
+
     def create_all_features(
         self,
         pdb_id: str,
@@ -387,6 +432,9 @@ class ValidationPDBDataset(BaseOF3Dataset):
         )
         sample_data["features"]["ground_truth"].update(
             self.get_ab_ag_features(pdb_id, sample_data)
+        )
+        sample_data["features"]["ground_truth"].update(
+            self.get_subset_features(pdb_id)
         )
         sample_data["features"]["atom_array"] = sample_data["atom_array"]
 

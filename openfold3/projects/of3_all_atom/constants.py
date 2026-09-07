@@ -25,6 +25,11 @@ from itertools import combinations_with_replacement
 
 from torchmetrics import MeanMetric, PearsonCorrCoef
 
+from openfold3.core.metrics.subsets import (
+    SUBSET_NAME_TO_ID,
+    SUBSETS_WITH_SUCCESS_RATE,
+)
+
 from openfold3.core.data.resources.lists import (
     AB_AG_CHAIN_PAIR_TYPES,
     AB_AG_CHAIN_TYPES,
@@ -173,10 +178,37 @@ VAL_EXTRA_METRICS = [
     ],
 ]
 
+# --- x0926a MCS-RMSD subset breakdown -------------------------------------------
+# Every name emitted at validation must be registered here or _update_epoch_metric
+# (runner.py) raises. Names follow the OF3 convention {metric}_{intra|inter}_{types}
+# with the subset appended. Keys are emitted only when the subset applies, so a run
+# whose validation set has an empty bin simply omits that key.
+SUBSET_LDDT_METRICS = [
+    f"lddt_inter_protein_ligand_{subset}"
+    for subset in SUBSET_NAME_TO_ID
+]
+
+# Aggregate success rate, plus per-subset for the adequately powered subsets only.
+SUBSET_SUCCESS_METRICS = [
+    "lddt_inter_protein_ligand_gt_08",
+    *[
+        f"lddt_inter_protein_ligand_gt_08_{subset}"
+        for subset in SUBSETS_WITH_SUCCESS_RATE
+    ],
+]
+
 VAL_LOGGED_METRICS = [
     *METRICS,
     *VAL_EXTRA_METRICS,
+    *SUBSET_LDDT_METRICS,
+    *SUBSET_SUCCESS_METRICS,
 ]
+
+# Continuous readout: correlation between per-example lddt_inter_protein_ligand and
+# that example's MCS-RMSD from the x0926a pose. One scalar per validation pass. Goes
+# more negative if fine-tuning memorises the x0926a pose; flat if it generalises.
+# Unlike the binned metrics this does not depend on any one bin being populated.
+MCS_RMSD_CORRELATION_METRIC = "pearson_correlation_lddt_mcs_rmsd_ligand"
 
 CORRELATION_METRICS = [
     "pearson_correlation_lddt_plddt_protein",
@@ -184,6 +216,7 @@ CORRELATION_METRICS = [
     "pearson_correlation_lddt_plddt_dna",
     "pearson_correlation_lddt_plddt_rna",
     "pearson_correlation_lddt_plddt_complex",
+    MCS_RMSD_CORRELATION_METRIC,
 ]
 
 METRICS_MAXIMIZE = [
