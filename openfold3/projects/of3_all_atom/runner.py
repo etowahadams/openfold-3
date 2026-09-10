@@ -893,7 +893,12 @@ class OpenFold3AllAtom(ModelRunner):
                     )
 
                 n_samples = getattr(metric_obj, attr_name).sum().item()
-                if n_samples > 0:
+
+                # A correlation needs at least two points; over a single sample it is
+                # undefined and computes to NaN, which would pass the n_samples > 0
+                # check and be logged as a NaN datapoint.
+                min_samples = 2 if isinstance(metric_obj, PearsonCorrCoef) else 1
+                if n_samples >= min_samples:
                     enabled_metrics[name] = result
 
             if self.per_sample_grad_clipping and self.logger is not None:
